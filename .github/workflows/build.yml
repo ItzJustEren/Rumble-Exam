@@ -1,0 +1,232 @@
+name: Rumble Exam Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Build from an archive that is safely extracted before platform generation.
+jobs:
+  prepare-source:
+    name: Package and extract source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create source archive
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          excluded = {".git", ".dart_tool", "build", ".generated_platforms", ".ci-source", "output"}
+          with ZipFile("rumble-exam-source-ci.zip", "w", ZIP_DEFLATED) as z:
+              for p in Path(".").rglob("*"):
+                  if p.is_file() and not any(part in excluded for part in p.parts):
+                      z.write(p, p.as_posix())
+          PY
+
+      - name: Extract source archive before build
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import shutil
+          archive = Path("rumble-exam-source-ci.zip")
+          target = Path(".ci-source")
+          if target.exists():
+              shutil.rmtree(target)
+          target.mkdir()
+          with ZipFile(archive) as z:
+              root = target.resolve()
+              for item in z.infolist():
+                  destination = (target / item.filename).resolve()
+                  if root not in destination.parents and destination != root:
+                      raise SystemExit(f"Unsafe archive path: {item.filename}")
+              z.extractall(target)
+          if not (target / "pubspec.yaml").exists():
+              raise SystemExit("Extracted source is missing pubspec.yaml at its root.")
+          PY
+
+      - name: Upload extracted source
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumble-exam-extracted-source
+          path: .ci-source/
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 6
+
+  android:
+    name: Android ARM64 APK
+    needs: prepare-source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download extracted source
+        uses: actions/download-artifact@v4
+        with:
+          name: rumble-exam-extracted-source
+          path: project
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android runner (Java, not Kotlin)
+        working-directory: project
+        run: python .github/scripts/prepare_platforms.py
+
+      - name: Install dependencies
+        working-directory: project
+        run: flutter pub get
+
+      - name: Require Metered publishable key
+        env:
+          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
+        shell: bash
+        run: |
+          if [[ -z "$METERED_REALTIME_KEY" || "$METERED_REALTIME_KEY" != pk_* ]]; then
+            echo "::error::Add the Metered publishable key as repository secret METERED_REALTIME_KEY (pk_live_...)."
+            exit 1
+          fi
+
+      - name: Build one universal APK
+        working-directory: project
+        env:
+          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
+        shell: bash
+        run: flutter build apk --release --target-platform android-arm64 --dart-define="METERED_REALTIME_KEY=$METERED_REALTIME_KEY"
+
+      - name: Enforce 120 MiB APK limit
+        working-directory: project
+        run: python .github/scripts/check_artifact_size.py 'build/app/outputs/flutter-apk/app-release.apk'
+
+      - name: Stage APK
+        shell: bash
+        run: |
+          mkdir -p output
+          cp project/build/app/outputs/flutter-apk/app-release.apk output/Rumble-Exam.apk
+
+      - name: Upload Android output
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumble-exam-android-output
+          path: output/Rumble-Exam.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows x64 setup.exe
+    needs: prepare-source
+    runs-on: windows-latest
+    steps:
+      - name: Download extracted source
+        uses: actions/download-artifact@v4
+        with:
+          name: rumble-exam-extracted-source
+          path: project
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Windows runner and embed app icon
+        working-directory: project
+        run: python .github/scripts/prepare_platforms.py
+
+      - name: Install dependencies
+        working-directory: project
+        run: flutter pub get
+
+      - name: Require Metered publishable key
+        shell: pwsh
+        env:
+          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:METERED_REALTIME_KEY) -or -not $env:METERED_REALTIME_KEY.StartsWith('pk_')) {
+            Write-Error 'Add the Metered publishable key as repository secret METERED_REALTIME_KEY (pk_live_...).'
+            exit 1
+          }
+
+      - name: Build Windows release
+        working-directory: project
+        env:
+          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
+        shell: pwsh
+        run: flutter build windows --release --dart-define="METERED_REALTIME_KEY=$env:METERED_REALTIME_KEY"
+
+      - name: Install Inno Setup 7
+        shell: pwsh
+        run: |
+          winget install --id JRSoftware.InnoSetup.7 --exact --silent --accept-package-agreements --accept-source-agreements
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup 7 compiler (ISCC.exe) was not found.' }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile the custom purple installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force project/output | Out-Null
+          & "$env:ISCC_PATH" /Qp project/installer/RumbleExam.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path project/output/setup.exe)) { throw 'setup.exe was not created.' }
+          Copy-Item project/output/setup.exe output-setup.exe -Force
+
+      - name: Enforce 120 MiB setup limit
+        run: python project/.github/scripts/check_artifact_size.py output-setup.exe
+
+      - name: Upload Windows output
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumble-exam-windows-output
+          path: output-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Collect the two final downloads
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: rumble-exam-android-output
+          path: output/android
+
+      - name: Download Windows setup
+        uses: actions/download-artifact@v4
+        with:
+          name: rumble-exam-windows-output
+          path: output/windows
+
+      - name: Create clean output folder with exactly two files
+        shell: bash
+        run: |
+          cp output/android/Rumble-Exam.apk output/Rumble-Exam.apk
+          cp output/windows/output-setup.exe output/setup.exe
+          rm -rf output/android output/windows
+          test "$(find output -maxdepth 1 -type f | wc -l)" -eq 2
+          ls -lh output
+
+      - name: Upload final two-file folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rumble-Exam-Output
+          path: output/*
+          if-no-files-found: error
+          compression-level: 0
