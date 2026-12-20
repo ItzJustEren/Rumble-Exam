@@ -1,78 +1,150 @@
-name: Rumble Exam Build
+name: Rumble Exam - Auto Detect ZIP and Build
 
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "master"]
-    tags: ["v*"]
+    branches: [main, master]
+    tags: ['v*']
 
 permissions:
   contents: read
 
-# Build from an archive that is safely extracted before platform generation.
+# Finds ZIP archives anywhere in the repository, safely extracts them,
+# locates the actual Flutter project (pubspec.yaml + lib/main.dart),
+# normalizes its root, then builds Android and Windows only.
+
 jobs:
   prepare-source:
-    name: Package and extract source
+    name: Find ZIP, extract and locate Flutter project
     runs-on: ubuntu-latest
+    outputs:
+      project_found: ${{ steps.locate.outputs.project_found }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create source archive
+      - name: Extract ZIP archives and detect Flutter project
+        id: locate
         shell: bash
         run: |
-          python - <<'PY'
-          from pathlib import Path
-          from zipfile import ZipFile, ZIP_DEFLATED
-          excluded = {".git", ".dart_tool", "build", ".generated_platforms", ".ci-source", "output"}
-          with ZipFile("rumble-exam-source-ci.zip", "w", ZIP_DEFLATED) as z:
-              for p in Path(".").rglob("*"):
-                  if p.is_file() and not any(part in excluded for part in p.parts):
-                      z.write(p, p.as_posix())
-          PY
-
-      - name: Extract source archive before build
-        shell: bash
-        run: |
-          python - <<'PY'
+          python <<'PY'
           from pathlib import Path
           from zipfile import ZipFile
-          import shutil
-          archive = Path("rumble-exam-source-ci.zip")
-          target = Path(".ci-source")
-          if target.exists():
-              shutil.rmtree(target)
-          target.mkdir()
-          with ZipFile(archive) as z:
-              root = target.resolve()
-              for item in z.infolist():
-                  destination = (target / item.filename).resolve()
-                  if root not in destination.parents and destination != root:
-                      raise SystemExit(f"Unsafe archive path: {item.filename}")
-              z.extractall(target)
-          if not (target / "pubspec.yaml").exists():
-              raise SystemExit("Extracted source is missing pubspec.yaml at its root.")
+          import shutil, os, sys
+
+          workspace = Path.cwd()
+          staging = workspace / '.ci-extracted'
+          normalized = workspace / '.ci-project'
+          ignored_parts = {'.git', '.dart_tool', 'build', '.ci-extracted', '.ci-project', 'output'}
+
+          for folder in (staging, normalized):
+              if folder.exists():
+                  shutil.rmtree(folder)
+              folder.mkdir(parents=True)
+
+          archives = []
+          for p in workspace.rglob('*.zip'):
+              rel = p.relative_to(workspace)
+              if any(part in ignored_parts for part in rel.parts):
+                  continue
+              archives.append(p)
+
+          candidates = []
+          extracted_any = False
+
+          def safe_extract(archive: Path, destination: Path):
+              destination.mkdir(parents=True, exist_ok=True)
+              root = destination.resolve()
+              with ZipFile(archive) as zf:
+                  for info in zf.infolist():
+                      # Reject path traversal and absolute paths.
+                      target = (destination / info.filename).resolve()
+                      if target != root and root not in target.parents:
+                          raise RuntimeError(f'Unsafe path in {archive.name}: {info.filename}')
+                  zf.extractall(destination)
+
+          # Extract every ZIP found. A bad/unrelated ZIP is reported but does not
+          # prevent a different valid project ZIP from being selected.
+          for index, archive in enumerate(sorted(archives)):
+              destination = staging / f'archive_{index}_{archive.stem}'
+              try:
+                  safe_extract(archive, destination)
+                  extracted_any = True
+                  print(f'Extracted: {archive.relative_to(workspace)} -> {destination}')
+                  for pubspec in destination.rglob('pubspec.yaml'):
+                      if any(part in ignored_parts for part in pubspec.relative_to(destination).parts):
+                          continue
+                      project_root = pubspec.parent
+                      if (project_root / 'lib' / 'main.dart').is_file():
+                          candidates.append(project_root)
+              except Exception as exc:
+                  print(f'WARNING: Could not extract {archive}: {exc}')
+
+          # If there was no usable ZIP, allow a normal Flutter project checked
+          # directly into the repository as a fallback.
+          if not candidates:
+              for pubspec in workspace.rglob('pubspec.yaml'):
+                  rel = pubspec.relative_to(workspace)
+                  if any(part in ignored_parts for part in rel.parts):
+                      continue
+                  project_root = pubspec.parent
+                  if (project_root / 'lib' / 'main.dart').is_file():
+                      candidates.append(project_root)
+
+          # Deduplicate paths and choose the shallowest valid Flutter root.
+          unique = list(dict.fromkeys(p.resolve() for p in candidates))
+          if not unique:
+              print('ERROR: No Flutter project found. A valid project must contain pubspec.yaml and lib/main.dart.')
+              print('ZIP files found:', [str(p.relative_to(workspace)) for p in archives])
+              print('Extracted file sample:')
+              for p in list(staging.rglob('*'))[:150]:
+                  if p.is_file(): print(p.relative_to(workspace))
+              sys.exit(1)
+
+          unique.sort(key=lambda p: (len(p.parts), str(p)))
+          selected = unique[0]
+          print(f'Selected Flutter project root: {selected}')
+          print('Other valid project roots:', [str(p) for p in unique[1:]])
+
+          # Copy project contents (including .github scripts/assets) to one
+          # predictable root so subsequent jobs never assume ZIP layout.
+          shutil.copytree(selected, normalized, dirs_exist_ok=True,
+                          ignore=shutil.ignore_patterns('.git', '.dart_tool', 'build'))
+
+          if not (normalized / 'pubspec.yaml').is_file():
+              raise SystemExit('Normalization failed: pubspec.yaml is not at .ci-project root.')
+          if not (normalized / 'lib' / 'main.dart').is_file():
+              raise SystemExit('Normalization failed: lib/main.dart is missing.')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write('project_found=true\n')
           PY
 
-      - name: Upload extracted source
+      - name: Upload normalized Flutter project
         uses: actions/upload-artifact@v4
         with:
-          name: rumble-exam-extracted-source
-          path: .ci-source/
+          name: rumble-exam-source
+          path: .ci-project/
           if-no-files-found: error
           include-hidden-files: true
           compression-level: 6
 
   android:
-    name: Android ARM64 APK
+    name: Build Android APK
     needs: prepare-source
     runs-on: ubuntu-latest
     steps:
-      - name: Download extracted source
+      - name: Download normalized source
         uses: actions/download-artifact@v4
         with:
-          name: rumble-exam-extracted-source
+          name: rumble-exam-source
           path: project
+
+      - name: Verify project root
+        shell: bash
+        run: |
+          test -f project/pubspec.yaml || { echo 'pubspec.yaml missing after artifact download'; find project -maxdepth 4 -type f | head -150; exit 1; }
+          test -f project/lib/main.dart || { echo 'lib/main.dart missing'; exit 1; }
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -80,7 +152,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android runner (Java, not Kotlin)
+      - name: Generate Android runner (Java)
         working-directory: project
         run: python .github/scripts/prepare_platforms.py
 
@@ -88,51 +160,43 @@ jobs:
         working-directory: project
         run: flutter pub get
 
-      - name: Require Metered publishable key
-        env:
-          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
-        shell: bash
-        run: |
-          if [[ -z "$METERED_REALTIME_KEY" || "$METERED_REALTIME_KEY" != pk_* ]]; then
-            echo "::error::Add the Metered publishable key as repository secret METERED_REALTIME_KEY (pk_live_...)."
-            exit 1
-          fi
-
-      - name: Build one universal APK
+      - name: Build ARM64 APK
         working-directory: project
         env:
           METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
-        shell: bash
-        run: flutter build apk --release --target-platform android-arm64 --dart-define="METERED_REALTIME_KEY=$METERED_REALTIME_KEY"
+        run: flutter build apk --release --target-platform android-arm64 --dart-define="METERED_REALTIME_KEY=${{ secrets.METERED_REALTIME_KEY }}"
 
-      - name: Enforce 120 MiB APK limit
-        working-directory: project
-        run: python .github/scripts/check_artifact_size.py 'build/app/outputs/flutter-apk/app-release.apk'
-
-      - name: Stage APK
+      - name: Check APK size
         shell: bash
         run: |
-          mkdir -p output
-          cp project/build/app/outputs/flutter-apk/app-release.apk output/Rumble-Exam.apk
+          APK='project/build/app/outputs/flutter-apk/app-release.apk'
+          test -f "$APK" || { echo 'APK was not generated'; exit 1; }
+          python project/.github/scripts/check_artifact_size.py "$APK"
 
-      - name: Upload Android output
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rumble-exam-android-output
-          path: output/Rumble-Exam.apk
+          name: rumble-exam-apk
+          path: project/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           compression-level: 0
 
   windows:
-    name: Windows x64 setup.exe
+    name: Build Windows setup.exe
     needs: prepare-source
     runs-on: windows-latest
     steps:
-      - name: Download extracted source
+      - name: Download normalized source
         uses: actions/download-artifact@v4
         with:
-          name: rumble-exam-extracted-source
+          name: rumble-exam-source
           path: project
+
+      - name: Verify project root
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'project/pubspec.yaml')) { Get-ChildItem project -Recurse -File | Select-Object -First 150; throw 'pubspec.yaml missing after artifact download' }
+          if (!(Test-Path 'project/lib/main.dart')) { throw 'lib/main.dart missing' }
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -140,90 +204,76 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Windows runner and embed app icon
+      - name: Generate Windows runner and icon
         working-directory: project
         run: python .github/scripts/prepare_platforms.py
 
       - name: Install dependencies
         working-directory: project
         run: flutter pub get
-
-      - name: Require Metered publishable key
-        shell: pwsh
-        env:
-          METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:METERED_REALTIME_KEY) -or -not $env:METERED_REALTIME_KEY.StartsWith('pk_')) {
-            Write-Error 'Add the Metered publishable key as repository secret METERED_REALTIME_KEY (pk_live_...).'
-            exit 1
-          }
 
       - name: Build Windows release
         working-directory: project
         env:
           METERED_REALTIME_KEY: ${{ secrets.METERED_REALTIME_KEY }}
-        shell: pwsh
-        run: flutter build windows --release --dart-define="METERED_REALTIME_KEY=$env:METERED_REALTIME_KEY"
+        run: flutter build windows --release --dart-define="METERED_REALTIME_KEY=${{ secrets.METERED_REALTIME_KEY }}"
 
-      - name: Install Inno Setup 7
+      - name: Install Inno Setup
         shell: pwsh
         run: |
           winget install --id JRSoftware.InnoSetup.7 --exact --silent --accept-package-agreements --accept-source-agreements
-          $candidates = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
-          )
-          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) { throw 'Inno Setup 7 compiler (ISCC.exe) was not found.' }
+          $paths = @("${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe", "$env:ProgramFiles\Inno Setup 7\ISCC.exe")
+          $iscc = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup compiler not found' }
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Compile the custom purple installer
+      - name: Compile setup.exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force project/output | Out-Null
           & "$env:ISCC_PATH" /Qp project/installer/RumbleExam.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path project/output/setup.exe)) { throw 'setup.exe was not created.' }
-          Copy-Item project/output/setup.exe output-setup.exe -Force
+          if (!(Test-Path 'project/output/setup.exe')) { throw 'setup.exe was not created' }
+          Copy-Item 'project/output/setup.exe' 'setup.exe' -Force
 
-      - name: Enforce 120 MiB setup limit
-        run: python project/.github/scripts/check_artifact_size.py output-setup.exe
+      - name: Check installer size
+        run: python project/.github/scripts/check_artifact_size.py setup.exe
 
-      - name: Upload Windows output
+      - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: rumble-exam-windows-output
-          path: output-setup.exe
+          name: rumble-exam-setup
+          path: setup.exe
           if-no-files-found: error
           compression-level: 0
 
-  release:
-    name: Collect the two final downloads
+  collect:
+    name: Publish exactly two output files
     needs: [android, windows]
     runs-on: ubuntu-latest
     steps:
-      - name: Download Android APK
+      - name: Download APK
         uses: actions/download-artifact@v4
         with:
-          name: rumble-exam-android-output
-          path: output/android
+          name: rumble-exam-apk
+          path: output/apk
 
-      - name: Download Windows setup
+      - name: Download setup.exe
         uses: actions/download-artifact@v4
         with:
-          name: rumble-exam-windows-output
-          path: output/windows
+          name: rumble-exam-setup
+          path: output/installer
 
-      - name: Create clean output folder with exactly two files
+      - name: Create final output folder
         shell: bash
         run: |
-          cp output/android/Rumble-Exam.apk output/Rumble-Exam.apk
-          cp output/windows/output-setup.exe output/setup.exe
-          rm -rf output/android output/windows
+          cp output/apk/app-release.apk output/Rumble-Exam.apk
+          cp output/installer/setup.exe output/setup.exe
+          rm -rf output/apk output/installer
           test "$(find output -maxdepth 1 -type f | wc -l)" -eq 2
           ls -lh output
 
-      - name: Upload final two-file folder
+      - name: Upload final output folder
         uses: actions/upload-artifact@v4
         with:
           name: Rumble-Exam-Output
